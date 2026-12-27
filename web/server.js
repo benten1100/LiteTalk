@@ -1,86 +1,77 @@
-// The screen video is relayed through this server, so viewers never need a direct connection.
+// Video is relayed through this server, so it works on any network (and counts as Render outbound bandwidth).
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
 
-const MAX_PEOPLE = 16;
-const MAX_BACKLOG = 1024 * 1024;
 const page = fs.readFileSync(path.join(__dirname, 'public', 'index.html'));
 const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
   res.end(page);
 });
 
-const rooms = new Map(); // room -> Map<id, ws>
+const rooms = new Map(); // room -> Set<ws>
 let nextId = 1;
-const send = (ws, msg) => ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
+const send = (ws, msg) => ws.readyState === 1 && ws.send(JSON.stringify(msg));
 
-function needKey(ws) {
-  const now = Date.now();
-  if (now - ws.askedKey < 500) return;
-  ws.askedKey = now;
+function update(people) {
+  const list = [...people].map((p) => ({ id: p.id, name: p.name, live: p.live, viewers: p.watchers.size }));
+  for (const p of people) send(p, { type: 'people', you: p.id, list });
+}
+function askKey(ws) {
+  if (Date.now() - ws.asked < 700) return;
+  ws.asked = Date.now();
   send(ws, { type: 'key' });
 }
 
 new WebSocketServer({ server, maxPayload: 2 * 1024 * 1024 }).on('connection', (ws) => {
-  let room;
-  const id = nextId++;
-  ws.askedKey = 0;
-  ws.synced = new Set(); // sharers whose stream this viewer can decode right now
-  ws.on('error', () => {});
-  ws.on('message', (raw, isBinary) => {
-    const people = rooms.get(room);
-
-    if (isBinary) { // one video frame: [1 byte: is keyframe][data]
-      if (!people || raw.length < 2) return;
-      const key = raw[0] === 1;
+  Object.assign(ws, { id: nextId++, live: false, watchers: new Map(), asked: 0 }); // watcher -> needs keyframe
+  let people;
+  ws.on('message', (raw, binary) => {
+    if (binary) {
+      if (!ws.live || raw.length < 2) return;
       const head = Buffer.alloc(4);
-      head.writeUInt32BE(id);
-      const packet = Buffer.concat([head, raw]);
-      for (const other of people.values()) {
-        if (other === ws || other.readyState !== 1) continue;
-        if (other.bufferedAmount > MAX_BACKLOG) { other.synced.delete(id); continue; }
-        if (key) other.synced.add(id);
-        if (other.synced.has(id)) other.send(packet);
-        else needKey(ws);
+      head.writeUInt32BE(ws.id);
+      const out = Buffer.concat([head, raw]);
+      const key = raw[0] === 1;
+      for (const [viewer, waiting] of ws.watchers) {
+        if (waiting && !key) { askKey(ws); continue; }
+        // slow viewer: skip frames instead of building up delay
+        if (viewer.bufferedAmount > 1.5e6) { ws.watchers.set(viewer, true); continue; }
+        viewer.send(out);
+        ws.watchers.set(viewer, false);
       }
       return;
     }
-
     let m;
     try { m = JSON.parse(raw); } catch { return; }
-    if (!m || typeof m !== 'object') return;
-
-    if (m.type === 'join' && !room) {
+    if (!m) return;
+    if (m.type === 'join' && !people) {
       if (typeof m.room !== 'string' || !/^[a-z0-9]{8,32}$/.test(m.room)) return;
-      const members = rooms.get(m.room) || new Map();
-      if (members.size >= MAX_PEOPLE) return send(ws, { type: 'error', text: 'ห้องเต็ม' });
-      members.set(id, ws);
-      room = m.room;
-      rooms.set(room, members);
-      for (const other of members.values()) send(other, { type: 'count', n: members.size });
-      for (const other of members.values()) if (other !== ws) send(other, { type: 'key' });
-      return;
-    }
-
-    if (people && m.type === 'stop') {
-      for (const other of people.values()) {
-        other.synced.delete(id);
-        if (other !== ws) send(other, { type: 'stop', from: id });
-      }
-    }
+      const found = rooms.get(m.room) || new Set();
+      if (found.size >= 30) return send(ws, { type: 'error', text: 'ห้องเต็ม' });
+      people = found;
+      rooms.set((ws.room = m.room), people);
+      ws.name = String(m.name || 'เพื่อน').slice(0, 24);
+      people.add(ws);
+    } else if (!people) return;
+    else if (m.type === 'live') {
+      ws.live = !!m.on;
+      if (!ws.live) ws.watchers.clear();
+    } else if (m.type === 'watch') {
+      const target = [...people].find((p) => p.id === m.id && p !== ws);
+      if (!target) return;
+      if (m.on && target.live) { target.watchers.set(ws, true); askKey(target); }
+      else target.watchers.delete(ws);
+    } else return;
+    update(people);
   });
-
   ws.on('close', () => {
-    const people = rooms.get(room);
     if (!people) return;
-    people.delete(id);
-    for (const other of people.values()) {
-      send(other, { type: 'stop', from: id });
-      send(other, { type: 'count', n: people.size });
-    }
-    if (!people.size) rooms.delete(room);
+    people.delete(ws);
+    for (const p of people) p.watchers.delete(ws);
+    if (people.size) update(people);
+    else rooms.delete(ws.room);
   });
 });
 
