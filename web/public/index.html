@@ -9,7 +9,7 @@
   h1{color:#a97bff;margin:8px 0}
   button{background:#7c4dff;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:16px;margin:4px;cursor:pointer}
   #grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px;margin-top:12px}
-  video{width:100%;max-height:80vh;background:#000;border-radius:10px;cursor:pointer}
+  canvas{width:100%;max-height:80vh;background:#000;border-radius:10px;cursor:pointer}
 </style>
 </head>
 <body>
@@ -23,130 +23,140 @@
 <div id="grid"></div>
 <script>
 const $ = (id) => document.getElementById(id);
-const config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
-const TOTAL_BITRATE = 8000000; // upload budget shared by all viewers
+const MAX_W = 1280, MAX_H = 720, FPS = 20, BITRATE = 1500000;
 const status = (t) => { $('status').textContent = t; };
 if (location.hash.length < 2) {
   location.hash = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 const room = location.hash.slice(1);
-const people = new Set();
-const out = new Map(); // my screen -> each other person
-const inn = new Map(); // their screen -> me
-let ws, stream, queue = Promise.resolve();
+const screens = new Map(); // sharer id -> { canvas, decoder }
+let ws, stream, encoder, last, wantKey = true, lastKeyAt = 0, count = 1;
 
-const signal = (to, data) => ws.readyState === 1 && ws.send(JSON.stringify({ type: 'signal', to, data }));
-const summary = () => status('ในห้อง ' + (people.size + 1) + ' คน · กำลังดู ' + inn.size + ' จอ' + (stream ? ' · คุณกำลังแชร์' : ''));
+const summary = () => status('ในห้อง ' + count + ' คน · กำลังดู ' + screens.size + ' จอ' + (stream ? ' · คุณกำลังแชร์' : ''));
 
 function connect() {
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
-  const ping = setInterval(() => ws.readyState === 1 && ws.send('{"type":"ping"}'), 25000);
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'join', room }));
-  // handle messages strictly one at a time
-  ws.onmessage = (e) => { queue = queue.then(() => handle(JSON.parse(e.data))).catch(console.error); };
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { ws.send(JSON.stringify({ type: 'join', room })); wantKey = true; };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== 'string') return onFrame(e.data);
+    const m = JSON.parse(e.data);
+    if (m.type === 'error') return status(m.text);
+    if (m.type === 'count') count = m.n;
+    if (m.type === 'stop') closeScreen(m.from);
+    if (m.type === 'key') { wantKey = true; if (last) encode(last); } // a still screen sends no new frames
+    summary();
+  };
   ws.onclose = () => {
-    clearInterval(ping);
-    for (const id of [...people]) leave(id);
+    for (const id of [...screens.keys()]) closeScreen(id);
     status('หลุดการเชื่อมต่อ กำลังต่อใหม่...');
     setTimeout(connect, 3000);
   };
 }
 
-async function handle(m) {
-  if (m.type === 'error') return status(m.text);
-  if (m.type === 'joined') { for (const id of m.peers) await arrive(id); }
-  else if (m.type === 'peer') await arrive(m.id);
-  else if (m.type === 'left') leave(m.id);
-  else if (m.type === 'signal') await onSignal(m.from, m.data);
-  summary();
+function closeScreen(id) {
+  const s = screens.get(id);
+  if (!s) return;
+  if (s.decoder.state !== 'closed') s.decoder.close();
+  s.canvas.remove();
+  screens.delete(id);
 }
 
-async function arrive(id) { people.add(id); if (stream) await offer(id); }
-function leave(id) { people.delete(id); closeOut(id); closeIn(id); }
-function closeOut(id) { const p = out.get(id); if (p) { p.close(); out.delete(id); } }
-function closeIn(id) {
-  const p = inn.get(id);
-  if (p) { p.pc.close(); p.video.remove(); inn.delete(id); }
-}
-
-// "mine" says whose screen the connection carries, seen from the sender of the message
-async function offer(id) {
-  closeOut(id);
-  const pc = new RTCPeerConnection(config);
-  out.set(id, pc);
-  stream.getVideoTracks().forEach((t) => pc.addTrack(t, stream));
-  pc.onicecandidate = (e) => e.candidate && signal(id, { mine: true, candidate: e.candidate });
-  await pc.setLocalDescription(await pc.createOffer());
-  signal(id, { mine: true, sdp: pc.localDescription });
-}
-
-async function tune() {
-  const each = Math.min(3000000, Math.floor(TOTAL_BITRATE / Math.max(1, out.size)));
-  for (const pc of out.values()) {
-    for (const s of pc.getSenders()) {
-      const p = s.getParameters();
-      if (!p.encodings || !p.encodings.length) continue;
-      p.encodings[0].maxBitrate = each;
-      p.degradationPreference = 'maintain-framerate';
-      await s.setParameters(p).catch(() => {});
-    }
+function onFrame(buf) {
+  if (!('VideoDecoder' in window)) return status('เบราว์เซอร์นี้ดูจอไม่ได้ ให้ใช้ Chrome หรือ Edge รุ่นใหม่');
+  const view = new DataView(buf);
+  const id = view.getUint32(0);
+  const key = view.getUint8(4) === 1;
+  let s = screens.get(id);
+  if (!s) {
+    if (!key) return;
+    const canvas = document.createElement('canvas');
+    canvas.title = 'กดเพื่อดูเต็มจอ';
+    canvas.onclick = () => canvas.requestFullscreen && canvas.requestFullscreen();
+    const g = canvas.getContext('2d');
+    const decoder = new VideoDecoder({
+      output: (f) => {
+        if (canvas.width !== f.displayWidth || canvas.height !== f.displayHeight) {
+          canvas.width = f.displayWidth;
+          canvas.height = f.displayHeight;
+        }
+        g.drawImage(f, 0, 0);
+        f.close();
+      },
+      error: (err) => { console.error(err); closeScreen(id); },
+    });
+    decoder.configure({ codec: 'vp8', optimizeForLatency: true });
+    s = { canvas, decoder };
+    screens.set(id, s);
+    $('grid').append(canvas);
+    summary();
   }
+  s.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: performance.now() * 1000, data: new Uint8Array(buf, 5) }));
 }
 
-async function onSignal(id, data) {
-  if (data.mine) { // about their screen
-    if (data.stop) return closeIn(id);
-    if (data.sdp) {
-      closeIn(id);
-      const pc = new RTCPeerConnection(config);
-      const video = document.createElement('video');
-      video.autoplay = video.muted = video.playsInline = true;
-      video.title = 'กดเพื่อดูเต็มจอ';
-      video.onclick = () => video.requestFullscreen();
-      inn.set(id, { pc, video });
-      pc.ontrack = (e) => {
-        // keep the receive buffer as small as the browser allows
-        if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
-        if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
-        video.srcObject = e.streams[0];
-        $('grid').append(video);
-      };
-      pc.onicecandidate = (e) => e.candidate && signal(id, { mine: false, candidate: e.candidate });
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed') status('ต่อตรงกับบางคนไม่ได้ ลองเปลี่ยนเน็ตหรือใช้ VPN');
-      };
-      await pc.setRemoteDescription(data.sdp);
-      await pc.setLocalDescription(await pc.createAnswer());
-      signal(id, { mine: false, sdp: pc.localDescription });
-    } else if (inn.has(id)) await inn.get(id).pc.addIceCandidate(data.candidate).catch(() => {});
-  } else { // about my screen
-    const pc = out.get(id);
-    if (!pc) return;
-    if (data.sdp) { await pc.setRemoteDescription(data.sdp); await tune(); }
-    else await pc.addIceCandidate(data.candidate).catch(() => {});
+function encode(frame) {
+  if (!encoder || ws.readyState !== 1 || ws.bufferedAmount > 512 * 1024 || encoder.encodeQueueSize > 2) return;
+  const scale = Math.min(1, MAX_W / frame.displayWidth, MAX_H / frame.displayHeight);
+  const width = Math.round(frame.displayWidth * scale / 2) * 2;
+  const height = Math.round(frame.displayHeight * scale / 2) * 2;
+  if (encoder.width !== width || encoder.height !== height) {
+    encoder.configure({ codec: 'vp8', width, height, bitrate: BITRATE, framerate: FPS, latencyMode: 'realtime' });
+    encoder.width = width;
+    encoder.height = height;
+    wantKey = true;
   }
+  const keyFrame = wantKey || performance.now() - lastKeyAt > 5000;
+  if (keyFrame) { wantKey = false; lastKeyAt = performance.now(); }
+  encoder.encode(frame, { keyFrame });
+}
+
+async function capture(track) {
+  const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done || !stream) { if (value) value.close(); break; }
+    if (last) last.close();
+    last = value;
+    encode(last);
+  }
+  reader.cancel().catch(() => {});
 }
 
 function stop() {
   if (!stream) return;
   stream.getTracks().forEach((t) => t.stop());
   stream = null;
-  for (const id of [...out.keys()]) { signal(id, { mine: true, stop: true }); closeOut(id); }
+  if (last) { last.close(); last = null; }
+  if (encoder.state !== 'closed') encoder.close();
+  encoder = null;
+  if (ws.readyState === 1) ws.send('{"type":"stop"}');
   $('share').hidden = false;
   $('stop').hidden = true;
   summary();
 }
 
 $('share').onclick = async () => {
+  if (!('VideoEncoder' in window) || !('MediaStreamTrackProcessor' in window)) return status('แชร์จอได้เฉพาะ Chrome หรือ Edge บนคอม');
   try {
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30, max: 30 }, height: { max: 1080 } }, audio: false });
-  } catch { return status('ไม่ได้เลือกหน้าจอ (ต้องใช้ Chrome หรือ Edge บนคอม)'); }
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: FPS, max: FPS } }, audio: false });
+  } catch { return status('ไม่ได้เลือกหน้าจอ'); }
+  encoder = new VideoEncoder({
+    output: (chunk) => {
+      if (ws.readyState !== 1) return;
+      const packet = new Uint8Array(1 + chunk.byteLength);
+      packet[0] = chunk.type === 'key' ? 1 : 0;
+      chunk.copyTo(packet.subarray(1));
+      ws.send(packet);
+    },
+    error: (err) => { console.error(err); stop(); status('เข้ารหัสวิดีโอไม่สำเร็จ'); },
+  });
+  wantKey = true;
   const track = stream.getVideoTracks()[0];
-  track.contentHint = 'motion';
   track.onended = stop;
   $('share').hidden = true;
   $('stop').hidden = false;
-  queue = queue.then(async () => { for (const id of people) await offer(id); summary(); }).catch(console.error);
+  summary();
+  capture(track).catch(console.error);
 };
 $('stop').onclick = stop;
 $('copy').onclick = async () => {
