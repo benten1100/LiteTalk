@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LiteTalk แชร์จอ</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:grid;grid-template:1fr auto/240px 1fr;background:#000;color:#dbdee1;font:15px system-ui,sans-serif}
+aside{grid-row:1/3;background:#2b2d31;padding:14px;overflow:auto}
+h1{font-size:18px;margin:0 0 12px;color:#fff}
+input,select{width:100%;background:#1e1f22;color:#fff;border:0;border-radius:6px;padding:8px;font:inherit}
+button{font:inherit;color:#fff;background:#4e5058;border:0;border-radius:8px;padding:10px 16px;cursor:pointer}
+:focus-visible{outline:2px solid #a78bfa}
+.person{display:flex;gap:8px;align-items:center;padding:6px 0}
+.dot{width:28px;height:28px;border-radius:50%;background:#7c4dff;display:grid;place-items:center;color:#fff;flex:none}
+.live{background:#da373c;color:#fff;border-radius:9px;padding:1px 7px;font-size:12px;margin-left:auto}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:10px;padding:12px;align-content:center;overflow:auto;min-height:0}
+main.focus{grid-template-columns:1fr}
+main.focus .tile:not(.big){display:none}
+.tile{position:relative;aspect-ratio:16/9;max-height:calc(100dvh - 110px);width:100%;background:#1e1f22;border-radius:10px;overflow:hidden;display:grid;place-items:center}
+.tile canvas,.tile video{position:absolute;width:100%;height:100%;object-fit:contain}
+.tag{position:absolute;left:8px;bottom:8px;background:#000a;border-radius:6px;padding:3px 9px}
+.tools{position:absolute;right:8px;top:8px;display:flex;gap:6px}
+.tools button{padding:5px 10px;background:#000a}
+.watch{position:relative;background:#5865f2}
+footer{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;align-items:center;padding:10px;background:#111214}
+footer select{width:auto}
+#share{background:#248046}#share.on{background:#da373c}
+small{color:#949ba4}
+@media(max-width:700px){body{grid-template:auto 1fr auto/1fr}aside{grid-row:auto;max-height:28dvh}}
+</style>
+</head>
+<body>
+<aside>
+  <h1>LiteTalk แชร์จอ</h1>
+  <input id="name" maxlength="24" placeholder="ชื่อของคุณ" aria-label="ชื่อของคุณ">
+  <p><button id="copy">คัดลอกลิงก์ห้อง</button></p>
+  <div id="list"></div>
+</aside>
+<main id="stage"><p id="empty" style="text-align:center">ยังไม่มีใครแชร์จอ กด “แชร์จอ” หรือส่งลิงก์ห้องให้เพื่อน</p></main>
+<footer>
+  <select id="quality" aria-label="คุณภาพ">
+    <option value="480,15,700000">ประหยัดเน็ต 480p</option>
+    <option value="720,30,2000000" selected>ลื่น 720p 30fps</option>
+    <option value="1080,30,4000000">ชัด 1080p 30fps</option>
+  </select>
+  <button id="share">แชร์จอ</button>
+  <small id="status" role="status">กำลังเชื่อมต่อ (ครั้งแรกอาจรอประมาณ 1 นาที)</small>
+  <small id="usage"></small>
+</footer>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls || '', textContent: text || '' });
+if (location.hash.length < 2) location.hash = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+let ws, me, people = [], bytes = 0;
+let stream, encoder, preview, last, size = '', viewers = 0, wantKey = true, lastSent = 0, lastKey = 0;
+const tiles = new Map(); // id -> {box, decoder}
+const say = (m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
+const status = (t) => { $('status').textContent = t; };
+try { $('name').value = localStorage.getItem('name') || ''; } catch {}
+$('name').onchange = () => { try { localStorage.setItem('name', $('name').value); } catch {} ws.close(); };
+
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    say({ type: 'join', room: location.hash.slice(1), name: $('name').value });
+    if (stream) say({ type: 'live', on: true });
+    status('เชื่อมต่อแล้ว');
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== 'string') return receive(e.data);
+    const m = JSON.parse(e.data);
+    if (m.type === 'key') wantKey = true;
+    if (m.type === 'error') status(m.text);
+    if (m.type === 'people') { me = m.you; people = m.list; render(); }
+  };
+  ws.onclose = () => {
+    people = []; viewers = 0; render();
+    status('หลุดการเชื่อมต่อ กำลังต่อใหม่');
+    setTimeout(connect, 2000);
+  };
+}
+
+function render() {
+  $('list').replaceChildren(...people.map((p) => {
+    const row = el('div', 'person');
+    row.append(el('span', 'dot', p.name[0].toUpperCase()), el('span', '', p.name + (p.id === me ? ' (คุณ)' : '')));
+    if (p.live) row.append(el('span', 'live', 'สด'));
+    return row;
+  }));
+  viewers = people.find((p) => p.id === me)?.viewers || 0;
+  for (const [id, t] of tiles) if (!people.some((p) => p.id === id && p.live)) { close(t); t.box.remove(); tiles.delete(id); }
+  for (const p of people) {
+    if (!p.live) continue;
+    let t = tiles.get(p.id);
+    if (!t) tiles.set(p.id, (t = makeTile(p)));
+    t.tag.textContent = p.name + ' · คนดู ' + p.viewers;
+  }
+  $('empty').hidden = tiles.size > 0;
+  if (!tiles.size) $('stage').classList.remove('focus');
+}
+
+function makeTile(p) {
+  const t = { id: p.id, box: el('div', 'tile'), tag: el('span', 'tag') };
+  const tools = el('div', 'tools'), big = el('button', '', 'ขยาย'), full = el('button', '', 'เต็มจอ');
+  big.onclick = () => { const on = t.box.classList.toggle('big'); $('stage').classList.toggle('focus', on); };
+  full.onclick = () => t.box.requestFullscreen?.();
+  tools.append(big, full);
+  if (p.id === me) {
+    preview = el('video');
+    preview.muted = preview.autoplay = preview.playsInline = true;
+    preview.srcObject = stream;
+    t.box.append(preview);
+  } else {
+    t.button = el('button', 'watch', 'ดูสตรีม');
+    t.button.onclick = () => watch(t);
+    const stop = el('button', '', 'หยุดดู');
+    stop.onclick = () => { say({ type: 'watch', id: t.id, on: false }); close(t); };
+    tools.prepend(stop);
+    t.box.append(t.button);
+  }
+  t.box.append(t.tag, tools);
+  $('stage').append(t.box);
+  return t;
+}
+
+function watch(t) {
+  if (!window.VideoDecoder) return status('เบราว์เซอร์นี้ดูไม่ได้ ใช้ Chrome หรือ Edge รุ่นใหม่');
+  t.canvas = el('canvas');
+  t.box.prepend(t.canvas);
+  t.button.hidden = true;
+  const ctx = t.canvas.getContext('2d');
+  t.fresh = true;
+  t.n = 0;
+  t.decoder = new VideoDecoder({
+    output: (f) => {
+      if (t.canvas && (t.canvas.width !== f.displayWidth || t.canvas.height !== f.displayHeight)) {
+        t.canvas.width = f.displayWidth; t.canvas.height = f.displayHeight;
+      }
+      ctx.drawImage(f, 0, 0);
+      f.close();
+    },
+    error: () => { close(t); status('ภาพสะดุด กด “ดูสตรีม” อีกครั้ง'); say({ type: 'watch', id: t.id, on: false }); },
+  });
+  t.decoder.configure({ codec: 'vp8', optimizeForLatency: true });
+  say({ type: 'watch', id: t.id, on: true });
+}
+
+function close(t) {
+  if (t.decoder && t.decoder.state !== 'closed') t.decoder.close();
+  t.decoder = null;
+  t.canvas?.remove();
+  t.canvas = null;
+  if (t.button) t.button.hidden = false;
+}
+
+function receive(buf) {
+  bytes += buf.byteLength;
+  const t = tiles.get(new DataView(buf).getUint32(0));
+  if (!t || !t.decoder) return;
+  const key = new Uint8Array(buf)[4] === 1;
+  if (t.fresh && !key) return;
+  t.fresh = false;
+  t.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: t.n++ * 33333, data: new Uint8Array(buf, 5) }));
+}
+
+function encode(frame) {
+  const [maxH, fps, bitrate] = $('quality').value.split(',').map(Number);
+  const now = performance.now();
+  if (!viewers || ws.readyState !== 1 || now - lastSent < 1000 / fps - 4 || ws.bufferedAmount > 1e6 || encoder.encodeQueueSize > 2) return;
+  const scale = Math.min(1, maxH / frame.displayHeight);
+  const width = Math.round(frame.displayWidth * scale / 2) * 2, height = Math.round(frame.displayHeight * scale / 2) * 2;
+  const next = [width, height, fps, bitrate].join();
+  if (next !== size) {
+    size = next;
+    encoder.configure({ codec: 'vp8', width, height, bitrate, framerate: fps, latencyMode: 'realtime' });
+    wantKey = true;
+  }
+  const keyFrame = wantKey || now - lastKey > 4000;
+  if (keyFrame) { wantKey = false; lastKey = now; }
+  lastSent = now;
+  const copy = new VideoFrame(frame, { timestamp: Math.round(now * 1000) });
+  encoder.encode(copy, { keyFrame });
+  copy.close();
+}
+
+async function share() {
+  if (!window.VideoEncoder || !window.MediaStreamTrackProcessor || !navigator.mediaDevices?.getDisplayMedia)
+    return status('การแชร์ต้องใช้ Chrome หรือ Edge บนคอม');
+  try { stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { max: 30 } }, audio: false }); }
+  catch { return status('ยังไม่ได้เลือกหน้าจอ'); }
+  encoder = new VideoEncoder({
+    output: (chunk) => {
+      const data = new Uint8Array(chunk.byteLength + 1);
+      data[0] = chunk.type === 'key' ? 1 : 0;
+      chunk.copyTo(data.subarray(1));
+      if (ws.readyState === 1) { ws.send(data); bytes += data.length * viewers; }
+    },
+    error: () => { stop(); status('เข้ารหัสภาพไม่ได้ ลองลดคุณภาพแล้วแชร์ใหม่'); },
+  });
+  size = '';
+  const track = stream.getVideoTracks()[0];
+  track.onended = stop;
+  $('share').textContent = 'หยุดแชร์';
+  $('share').classList.add('on');
+  say({ type: 'live', on: true });
+  const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+  for (;;) {
+    const { value, done } = await reader.read().catch(() => ({ done: true }));
+    if (done) break;
+    if (!stream || stream.getVideoTracks()[0] !== track) { value.close(); break; }
+    last?.close();
+    last = value;
+    encode(value);
+  }
+}
+
+function stop() {
+  if (!stream) return;
+  stream.getTracks().forEach((t) => t.stop());
+  stream = null;
+  if (encoder.state !== 'closed') encoder.close();
+  last?.close();
+  last = null;
+  $('share').textContent = 'แชร์จอ';
+  $('share').classList.remove('on');
+  say({ type: 'live', on: false });
+}
+
+// a still screen produces no new frames, so resend the last one for new viewers
+setInterval(() => { if (stream && last && performance.now() - lastSent > 900) encode(last); }, 500);
+setInterval(() => { $('usage').textContent = 'ใช้เน็ต Render รอบนี้ประมาณ ' + (bytes / 1e6).toFixed(1) + ' MB'; }, 2000);
+setInterval(() => say({ type: 'ping' }), 25000);
+$('share').onclick = () => (stream ? stop() : share());
+$('copy').onclick = () => navigator.clipboard.writeText(location.href).then(() => status('คัดลอกลิงก์แล้ว'), () => status(location.href));
+addEventListener('hashchange', () => location.reload());
+connect();
+</script>
+</body>
+</html>
