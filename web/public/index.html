@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lite Screen</title>
+<style>
+  body{margin:0;padding:16px;background:#0b0814;color:#eee;font-family:system-ui,sans-serif;text-align:center}
+  h1{color:#a97bff;margin:8px 0}
+  button{background:#7c4dff;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:16px;margin:4px;cursor:pointer}
+  #grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:12px;margin-top:12px}
+  video{width:100%;max-height:80vh;background:#000;border-radius:10px;cursor:pointer}
+</style>
+</head>
+<body>
+<h1>Lite Screen</h1>
+<div>
+  <button id="share">เริ่มแชร์จอ</button>
+  <button id="stop" hidden>หยุดแชร์</button>
+  <button id="copy">คัดลอกลิงก์ให้เพื่อน</button>
+</div>
+<p id="status">กำลังเชื่อมต่อ (ครั้งแรกอาจรอประมาณ 1 นาที)</p>
+<div id="grid"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+const TOTAL_BITRATE = 8000000; // upload budget shared by all viewers
+const status = (t) => { $('status').textContent = t; };
+if (location.hash.length < 2) {
+  location.hash = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+const room = location.hash.slice(1);
+const people = new Set();
+const out = new Map(); // my screen -> each other person
+const inn = new Map(); // their screen -> me
+let ws, stream, queue = Promise.resolve();
+
+const signal = (to, data) => ws.readyState === 1 && ws.send(JSON.stringify({ type: 'signal', to, data }));
+const summary = () => status('ในห้อง ' + (people.size + 1) + ' คน · กำลังดู ' + inn.size + ' จอ' + (stream ? ' · คุณกำลังแชร์' : ''));
+
+function connect() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  const ping = setInterval(() => ws.readyState === 1 && ws.send('{"type":"ping"}'), 25000);
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'join', room }));
+  // handle messages strictly one at a time
+  ws.onmessage = (e) => { queue = queue.then(() => handle(JSON.parse(e.data))).catch(console.error); };
+  ws.onclose = () => {
+    clearInterval(ping);
+    for (const id of [...people]) leave(id);
+    status('หลุดการเชื่อมต่อ กำลังต่อใหม่...');
+    setTimeout(connect, 3000);
+  };
+}
+
+async function handle(m) {
+  if (m.type === 'error') return status(m.text);
+  if (m.type === 'joined') { for (const id of m.peers) await arrive(id); }
+  else if (m.type === 'peer') await arrive(m.id);
+  else if (m.type === 'left') leave(m.id);
+  else if (m.type === 'signal') await onSignal(m.from, m.data);
+  summary();
+}
+
+async function arrive(id) { people.add(id); if (stream) await offer(id); }
+function leave(id) { people.delete(id); closeOut(id); closeIn(id); }
+function closeOut(id) { const p = out.get(id); if (p) { p.close(); out.delete(id); } }
+function closeIn(id) {
+  const p = inn.get(id);
+  if (p) { p.pc.close(); p.video.remove(); inn.delete(id); }
+}
+
+// "mine" says whose screen the connection carries, seen from the sender of the message
+async function offer(id) {
+  closeOut(id);
+  const pc = new RTCPeerConnection(config);
+  out.set(id, pc);
+  stream.getVideoTracks().forEach((t) => pc.addTrack(t, stream));
+  pc.onicecandidate = (e) => e.candidate && signal(id, { mine: true, candidate: e.candidate });
+  await pc.setLocalDescription(await pc.createOffer());
+  signal(id, { mine: true, sdp: pc.localDescription });
+}
+
+async function tune() {
+  const each = Math.min(3000000, Math.floor(TOTAL_BITRATE / Math.max(1, out.size)));
+  for (const pc of out.values()) {
+    for (const s of pc.getSenders()) {
+      const p = s.getParameters();
+      if (!p.encodings || !p.encodings.length) continue;
+      p.encodings[0].maxBitrate = each;
+      p.degradationPreference = 'maintain-framerate';
+      await s.setParameters(p).catch(() => {});
+    }
+  }
+}
+
+async function onSignal(id, data) {
+  if (data.mine) { // about their screen
+    if (data.stop) return closeIn(id);
+    if (data.sdp) {
+      closeIn(id);
+      const pc = new RTCPeerConnection(config);
+      const video = document.createElement('video');
+      video.autoplay = video.muted = video.playsInline = true;
+      video.title = 'กดเพื่อดูเต็มจอ';
+      video.onclick = () => video.requestFullscreen();
+      inn.set(id, { pc, video });
+      pc.ontrack = (e) => {
+        // keep the receive buffer as small as the browser allows
+        if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
+        if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
+        video.srcObject = e.streams[0];
+        $('grid').append(video);
+      };
+      pc.onicecandidate = (e) => e.candidate && signal(id, { mine: false, candidate: e.candidate });
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed') status('ต่อตรงกับบางคนไม่ได้ ลองเปลี่ยนเน็ตหรือใช้ VPN');
+      };
+      await pc.setRemoteDescription(data.sdp);
+      await pc.setLocalDescription(await pc.createAnswer());
+      signal(id, { mine: false, sdp: pc.localDescription });
+    } else if (inn.has(id)) await inn.get(id).pc.addIceCandidate(data.candidate).catch(() => {});
+  } else { // about my screen
+    const pc = out.get(id);
+    if (!pc) return;
+    if (data.sdp) { await pc.setRemoteDescription(data.sdp); await tune(); }
+    else await pc.addIceCandidate(data.candidate).catch(() => {});
+  }
+}
+
+function stop() {
+  if (!stream) return;
+  stream.getTracks().forEach((t) => t.stop());
+  stream = null;
+  for (const id of [...out.keys()]) { signal(id, { mine: true, stop: true }); closeOut(id); }
+  $('share').hidden = false;
+  $('stop').hidden = true;
+  summary();
+}
+
+$('share').onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30, max: 30 }, height: { max: 1080 } }, audio: false });
+  } catch { return status('ไม่ได้เลือกหน้าจอ (ต้องใช้ Chrome หรือ Edge บนคอม)'); }
+  const track = stream.getVideoTracks()[0];
+  track.contentHint = 'motion';
+  track.onended = stop;
+  $('share').hidden = true;
+  $('stop').hidden = false;
+  queue = queue.then(async () => { for (const id of people) await offer(id); summary(); }).catch(console.error);
+};
+$('stop').onclick = stop;
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(location.href); status('คัดลอกลิงก์แล้ว'); }
+  catch { status(location.href); }
+};
+addEventListener('hashchange', () => location.reload());
+connect();
+</script>
+</body>
+</html>
