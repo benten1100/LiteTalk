@@ -85,8 +85,60 @@ function relay(ws, room, role) {
   });
 }
 
+// สมุดเลขห้องของโปรแกรม LiteTalk: จับคู่อย่างเดียว เสียง/แชท/จอไม่ผ่านที่นี่
+const books = new Map(); // เลขห้อง -> { ws, key, waiting: Map<id, ws> }
+const book = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+const tries = new Map(); // IP -> จำนวนครั้งที่ค้นในนาทีนี้ (กันไล่เดาเลขห้อง)
+setInterval(() => tries.clear(), 60000);
+setInterval(() => book.clients.forEach((ws) => { if (Date.now() - ws.seen > 90000) ws.terminate(); }), 30000);
+
+function bookRoom(ws, code, role, key, ip) {
+  ws.seen = Date.now();
+  ws.on('error', () => {});
+  if (role === 'host') {
+    const old = books.get(code);
+    if (old && old.key !== key) return ws.close(); // เลขนี้มีเจ้าของอยู่
+    if (old) old.ws.terminate();
+    const entry = { ws, key, waiting: new Map() };
+    books.set(code, entry);
+    ws.on('message', (data) => {
+      ws.seen = Date.now();
+      const text = String(data);
+      if (text === 'p') return ws.send('p');
+      const [type, id, list] = text.split('|');
+      const guest = type === 'A' && entry.waiting.get(id);
+      if (guest) { entry.waiting.delete(id); guest.send('A|' + list); guest.close(); }
+    });
+    ws.on('close', () => { if (books.get(code) === entry) books.delete(code); });
+    return;
+  }
+  const count = (tries.get(ip) || 0) + 1;
+  tries.set(ip, count);
+  if (count > 20) return ws.close();
+  const id = String(nextId++);
+  let entry;
+  ws.on('message', (data) => {
+    ws.seen = Date.now();
+    const text = String(data);
+    if (entry || !/^[0-9]+;[0-9.:,]+$/.test(text)) return;
+    entry = books.get(code);
+    if (!entry || entry.waiting.size >= 20) { ws.send('N'); return ws.close(); }
+    entry.waiting.set(id, ws);
+    entry.ws.send('J|' + id + '|' + text);
+    setTimeout(() => ws.close(), 15000);
+  });
+  ws.on('close', () => { if (entry) entry.waiting.delete(id); });
+}
+
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/room') {
+    const code = url.searchParams.get('c') || '';
+    const role = url.searchParams.get('role');
+    if (!/^[0-9]{3,15}$/.test(code) || (role !== 'host' && role !== 'guest')) return socket.destroy();
+    const ip = String(req.headers['x-forwarded-for'] || socket.remoteAddress).split(',')[0].trim();
+    return book.handleUpgrade(req, socket, head, (ws) => bookRoom(ws, code, role, url.searchParams.get('k') || '', ip));
+  }
   if (url.pathname !== '/app') return web.handleUpgrade(req, socket, head, (ws) => web.emit('connection', ws, req));
   const room = url.searchParams.get('r') || '';
   const role = url.searchParams.get('role');
